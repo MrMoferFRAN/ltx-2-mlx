@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -47,6 +48,27 @@ logger = logging.getLogger(__name__)
 StepCallback = Callable[[int, int, list[Path]], None]
 
 MEMORY_CHECK_INTERVAL = 200
+
+
+def _seed_training_rng(seed: int) -> None:
+    """Seed model operations and Python-side data shuffling together."""
+    mx.random.seed(seed)
+    random.seed(seed)
+
+
+def _normalize_lora_checkpoint_weights(weights: dict[str, mx.array]) -> dict[str, mx.array]:
+    """Convert saved diffusers-style LoRA tensors back to MLX module keys."""
+    normalized: dict[str, mx.array] = {}
+    for raw_key, value in weights.items():
+        key = raw_key.removeprefix("diffusion_model.")
+        if key.endswith(".lora_A.weight"):
+            normalized[key[: -len(".lora_A.weight")] + ".lora_a"] = mx.transpose(value)
+        elif key.endswith(".lora_B.weight"):
+            normalized[key[: -len(".lora_B.weight")] + ".lora_b"] = mx.transpose(value)
+        elif key.endswith((".lora_a", ".lora_b")):
+            # Retain support for early native-MLX checkpoints.
+            normalized[key] = value
+    return normalized
 
 
 def _materialize(x: Any) -> None:
@@ -111,7 +133,7 @@ class LtxvTrainer:
         train_start_time = time.time()
 
         # Set random seed
-        mx.random.seed(cfg.seed)
+        _seed_training_rng(cfg.seed)
         logger.debug("Using seed: %d", cfg.seed)
 
         self._init_optimizer()
@@ -166,7 +188,12 @@ class LtxvTrainer:
 
                 # Forward + backward
                 loss, grads = loss_and_grad_fn(batch)
-                _materialize(loss)
+                # MLX executes lazily. Materialize the gradients at this
+                # boundary so gradient clipping and the optimizer update do
+                # not extend the full forward/backward graph. Besides making
+                # step accounting accurate, this keeps peak memory bounded by
+                # the largest phase instead of the sum of all three phases.
+                _materialize((loss, grads))
 
                 # Accumulate gradients
                 if accum_steps > 1:
@@ -282,7 +309,15 @@ class LtxvTrainer:
             batch_size=cfg.optimization.batch_size,
         )
 
-        saved_path = self._save_checkpoint()
+        checkpoint_prefix = "lora" if cfg.model.training_mode == "lora" else "model"
+        expected_final_name = f"{checkpoint_prefix}_weights_step_{self._global_step:05d}.safetensors"
+        if self._checkpoint_paths and self._checkpoint_paths[-1].name == expected_final_name:
+            # The final optimization step may already have hit the periodic
+            # checkpoint interval. Reuse it instead of writing it twice and
+            # counting the duplicate toward keep_last_n.
+            saved_path = self._checkpoint_paths[-1]
+        else:
+            saved_path = self._save_checkpoint()
 
         self._log_training_stats(stats)
 
@@ -564,15 +599,12 @@ class LtxvTrainer:
         weights = mx.load(str(checkpoint_path))
 
         if self._config.model.training_mode == "lora":
-            # Filter to LoRA weights only and strip prefix
-            lora_weights = {}
-            for k, v in weights.items():
-                k = k.replace("diffusion_model.", "", 1)
-                if "lora_a" in k or "lora_b" in k:
-                    lora_weights[k] = v
+            lora_weights = _normalize_lora_checkpoint_weights(weights)
             if lora_weights:
                 self._transformer.load_weights(list(lora_weights.items()), strict=False)
                 logger.info("LoRA checkpoint loaded successfully")
+            else:
+                raise ValueError(f"LoRA checkpoint contains no compatible adapter weights: {checkpoint_path}")
         else:
             self._transformer.load_weights(list(weights.items()), strict=True)
             logger.info("Full model checkpoint loaded successfully")
@@ -816,12 +848,20 @@ class LtxvTrainer:
                     key = key[: -len(".lora_b")] + ".lora_B.weight"
                     param = mx.transpose(param)
                 state_dict[key] = np.array(param.astype(mx.float32))
-            save_safetensors(state_dict, str(saved_path))
+            save_safetensors(
+                state_dict,
+                str(saved_path),
+                metadata=self._build_checkpoint_metadata(),
+            )
         else:
             state_dict = {}
             for name, param in nn.utils.tree_flatten(self._transformer.parameters()):
                 state_dict[name] = np.array(param)
-            save_safetensors(state_dict, str(saved_path))
+            save_safetensors(
+                state_dict,
+                str(saved_path),
+                metadata=self._build_checkpoint_metadata(),
+            )
 
         logger.info(
             "%s weights for step %d saved in %s",
@@ -833,6 +873,18 @@ class LtxvTrainer:
         self._checkpoint_paths.append(saved_path)
         self._cleanup_checkpoints()
         return saved_path
+
+    def _build_checkpoint_metadata(self) -> dict[str, str]:
+        """Return strategy metadata converted for safetensors."""
+        metadata = dict(self._training_strategy.get_checkpoint_metadata())
+        config = getattr(self, "_config", None)
+        lora = getattr(config, "lora", None)
+        if lora is not None:
+            # LoRALinear applies alpha/rank during training, while generic
+            # safetensors fusion consumes an explicit strength.
+            metadata.update(lora_rank=lora.rank, lora_alpha=lora.alpha)
+        metadata.update(getattr(self, "_checkpoint_metadata_overrides", {}))
+        return {key: str(value) for key, value in metadata.items()}
 
     def _cleanup_checkpoints(self) -> None:
         """Clean up old checkpoints."""

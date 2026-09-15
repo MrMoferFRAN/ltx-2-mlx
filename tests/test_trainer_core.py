@@ -14,6 +14,45 @@ import pytest
 from safetensors.numpy import load_file as load_safetensors
 from safetensors.numpy import save_file as save_safetensors
 
+
+def test_training_seed_covers_python_data_shuffle() -> None:
+    """The configured seed must reproduce Python-side dataloader ordering."""
+    import random
+
+    from ltx_trainer_mlx.trainer import _seed_training_rng
+
+    _seed_training_rng(42)
+    first = list(range(16))
+    random.shuffle(first)
+
+    _seed_training_rng(42)
+    second = list(range(16))
+    random.shuffle(second)
+
+    assert first == second
+
+
+def test_saved_lora_weights_normalize_back_to_mlx_layout() -> None:
+    """Diffusers checkpoint names and transposes must round-trip on resume."""
+    from ltx_trainer_mlx.trainer import _normalize_lora_checkpoint_weights
+
+    saved_a = mx.arange(3 * 5).reshape(3, 5)
+    saved_b = mx.arange(7 * 3).reshape(7, 3)
+    normalized = _normalize_lora_checkpoint_weights(
+        {
+            "diffusion_model.blocks.0.to_q.lora_A.weight": saved_a,
+            "diffusion_model.blocks.0.to_q.lora_B.weight": saved_b,
+            "diffusion_model.blocks.0.to_q.linear.weight": mx.zeros((7, 5)),
+        }
+    )
+
+    assert set(normalized) == {
+        "blocks.0.to_q.lora_a",
+        "blocks.0.to_q.lora_b",
+    }
+    assert mx.array_equal(normalized["blocks.0.to_q.lora_a"], mx.transpose(saved_a)).item()
+    assert mx.array_equal(normalized["blocks.0.to_q.lora_b"], mx.transpose(saved_b)).item()
+
 # ---------------------------------------------------------------------------
 # 1. TestStrategyFactory
 # ---------------------------------------------------------------------------
@@ -81,6 +120,21 @@ class TestStrategyFactory:
         assert isinstance(strategy, TextToVideoStrategy)
         assert strategy.requires_audio is True
 
+    def test_stage2_terminal_distill(self) -> None:
+        """The stage-2 config creates an audio-video terminal strategy."""
+        from ltx_trainer_mlx.config import TrainingStrategyConfig
+        from ltx_trainer_mlx.training_strategies import (
+            Stage2TerminalDistillStrategy,
+            get_training_strategy,
+        )
+
+        config = TrainingStrategyConfig(name="stage2_terminal_distill")
+        strategy = get_training_strategy(config)
+
+        assert isinstance(strategy, Stage2TerminalDistillStrategy)
+        assert strategy.requires_audio
+        assert strategy.config.sigma == 0.909375
+
 
 # ---------------------------------------------------------------------------
 # 2. TestLoraCheckpointFormat
@@ -93,6 +147,43 @@ class TestLoraCheckpointFormat:
     Simulates the save logic from trainer.py _save_checkpoint by creating
     a small nn.Module with LoRALinear layers and running the same conversion.
     """
+
+    def test_strategy_checkpoint_metadata_is_stringified(self) -> None:
+        from ltx_trainer_mlx.trainer import LtxvTrainer
+
+        trainer = object.__new__(LtxvTrainer)
+        trainer._training_strategy = type(
+            "Strategy",
+            (),
+            {"get_checkpoint_metadata": lambda _self: {"stage2_steps": 1, "sigma": 0.909375}},
+        )()
+
+        assert trainer._build_checkpoint_metadata() == {
+            "stage2_steps": "1",
+            "sigma": "0.909375",
+        }
+
+    def test_lora_scale_is_persisted_in_checkpoint_metadata(self) -> None:
+        from ltx_trainer_mlx.trainer import LtxvTrainer
+
+        trainer = object.__new__(LtxvTrainer)
+        trainer._training_strategy = type("Strategy", (), {"get_checkpoint_metadata": lambda _self: {}})()
+        trainer._config = type("Config", (), {"lora": type("Lora", (), {"rank": 8, "alpha": 4})()})()
+
+        assert trainer._build_checkpoint_metadata() == {"lora_rank": "8", "lora_alpha": "4"}
+
+    def test_checkpoint_metadata_allows_experimental_overrides(self) -> None:
+        from ltx_trainer_mlx.trainer import LtxvTrainer
+
+        trainer = object.__new__(LtxvTrainer)
+        trainer._training_strategy = type("Strategy", (), {"get_checkpoint_metadata": lambda _self: {}})()
+        trainer._config = type("Config", (), {"lora": None})()
+        trainer._checkpoint_metadata_overrides = {"distillation_objective": "dmd2", "updates": 2}
+
+        assert trainer._build_checkpoint_metadata() == {
+            "distillation_objective": "dmd2",
+            "updates": "2",
+        }
 
     @pytest.fixture()
     def lora_checkpoint(self, tmp_path: Path) -> tuple[Path, int, int, int]:

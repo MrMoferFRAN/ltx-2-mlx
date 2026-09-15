@@ -10,6 +10,8 @@ for 2.3.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -159,7 +161,18 @@ def _state(shape: tuple, seed: int) -> LatentState:
     )
 
 
-def _run_loop(seed, noise_seed, sigmas=None, eta=1.0, s_noise=1.0, model=None):
+def _run_loop(
+    seed,
+    noise_seed,
+    sigmas=None,
+    eta=1.0,
+    s_noise=1.0,
+    model=None,
+    noise_step_indices=None,
+    noise_total_steps=None,
+    noise_step_spans=None,
+    noise_reference_sigmas=None,
+):
     """Run ancestral_denoise_loop with fake model + tiny states; return (out, model)."""
     video_state = _state((1, 32, 8), seed)
     audio_state = _state((1, 16, 8), seed + 1)
@@ -173,6 +186,10 @@ def _run_loop(seed, noise_seed, sigmas=None, eta=1.0, s_noise=1.0, model=None):
         sigmas=sigmas if sigmas is not None else list(DISTILLED_SIGMAS),
         show_progress=False,
         noise_seed=noise_seed,
+        noise_step_indices=noise_step_indices,
+        noise_total_steps=noise_total_steps,
+        noise_step_spans=noise_step_spans,
+        noise_reference_sigmas=noise_reference_sigmas,
         eta=eta,
         s_noise=s_noise,
     )
@@ -181,6 +198,89 @@ def _run_loop(seed, noise_seed, sigmas=None, eta=1.0, s_noise=1.0, model=None):
 
 
 class TestAncestralDenoiseLoop:
+    def test_explicit_identity_noise_mapping_preserves_default_output(self):
+        sigmas = [1.0, 0.75, 0.5, 0.0]
+        default, _ = _run_loop(42, 10042, sigmas=sigmas)
+        mapped, _ = _run_loop(
+            42,
+            10042,
+            sigmas=sigmas,
+            noise_step_indices=[0, 1, 2],
+            noise_total_steps=3,
+        )
+        assert mx.array_equal(default.video_latent, mapped.video_latent).item()
+        assert mx.array_equal(default.audio_latent, mapped.audio_latent).item()
+
+    def test_compressed_schedule_selects_original_noise_lanes(self, monkeypatch):
+        import ltx_pipelines_mlx.utils.samplers as samplers
+
+        noise_seed = 10042
+        selected_keys = []
+        original_helper = samplers._ancestral_noise_from_key
+
+        def record_key(step_key, video_shape, audio_shape):
+            selected_keys.append(np.array(step_key))
+            return original_helper(step_key, video_shape, audio_shape)
+
+        monkeypatch.setattr(samplers, "_ancestral_noise_from_key", record_key)
+        _run_loop(
+            42,
+            noise_seed,
+            sigmas=[1.0, 0.5, 0.0],
+            noise_step_indices=[3, 7],
+            noise_total_steps=8,
+        )
+
+        # The terminal transition does not draw noise; the non-terminal one
+        # must use lane 3 from the original eight-transition stream.
+        expected_key = mx.random.split(mx.random.key(noise_seed), 8)[3]
+        assert len(selected_keys) == 1
+        np.testing.assert_array_equal(selected_keys[0], np.array(expected_key))
+
+    def test_compressed_span_schedule_uses_every_covered_lane(self, monkeypatch):
+        import ltx_pipelines_mlx.utils.samplers as samplers
+
+        observed = []
+        original_helper = samplers.ancestral_span_noise
+
+        def record_span(*args, **kwargs):
+            observed.append((args[2], args[3]))
+            return original_helper(*args, **kwargs)
+
+        monkeypatch.setattr(samplers, "ancestral_span_noise", record_span)
+        _run_loop(
+            42,
+            10042,
+            sigmas=[1.0, 0.98125, 0.0],
+            noise_step_spans=[(0, 3), (3, 8)],
+            noise_reference_sigmas=list(DISTILLED_SIGMAS),
+            noise_total_steps=8,
+        )
+
+        # The terminal transition draws no noise; the first coarse transition
+        # aggregates original lanes 0, 1, and 2.
+        assert observed == [(0, 3)]
+
+    @pytest.mark.parametrize(
+        ("indices", "total", "message"),
+        [
+            ([0, 1], None, "provided together"),
+            (None, 2, "provided together"),
+            ([0, 1], 0, "must be positive"),
+            ([0], 2, "one index per transition"),
+            ([0, 2], 2, "must be in"),
+        ],
+    )
+    def test_noise_mapping_validation(self, indices, total, message):
+        with pytest.raises(ValueError, match=message):
+            _run_loop(
+                42,
+                10042,
+                sigmas=[1.0, 0.5, 0.0],
+                noise_step_indices=indices,
+                noise_total_steps=total,
+            )
+
     def test_same_seed_is_deterministic(self):
         out1, fake1 = _run_loop(42, 42 + 10000)
         out2, fake2 = _run_loop(42, 42 + 10000)
@@ -222,6 +322,27 @@ class TestAncestralDenoiseLoop:
             assert audio_dtype == mx.bfloat16
         assert out.video_latent.dtype == mx.bfloat16
         assert out.audio_latent.dtype == mx.bfloat16
+
+    def test_step_callback_observes_every_completed_transition(self):
+        observed = []
+        video_state = _state((1, 8, 4), 12)
+        audio_state = _state((1, 4, 4), 13)
+        out = ancestral_denoise_loop(
+            model=_FakeModel(),
+            video_state=video_state,
+            audio_state=audio_state,
+            video_text_embeds=mx.zeros((1, 2, 4)),
+            audio_text_embeds=mx.zeros((1, 2, 4)),
+            sigmas=[1.0, 0.5, 0.0],
+            show_progress=False,
+            noise_seed=10012,
+            step_callback=lambda sigma, video, audio: observed.append((sigma, video, audio)),
+        )
+        mx.eval(out.video_latent, out.audio_latent)
+
+        assert [item[0] for item in observed] == [0.5, 0.0]
+        assert mx.array_equal(observed[-1][1], out.video_latent).item()
+        assert mx.array_equal(observed[-1][2], out.audio_latent).item()
 
 
 # ---------------------------------------------------------------------------
@@ -328,3 +449,59 @@ class TestDistilledPipelineSamplerSelection:
             else:
                 assert calls["ancestral"] == 0, f"{version}: 2.3 must not use ancestral"
                 assert calls["deterministic"] == 2, f"{version}: both stages deterministic"
+
+    def test_fast_stage1_uses_qualified_schedule_and_original_noise_lanes(self, tmp_path, monkeypatch):
+        from ltx_pipelines_mlx.distilled import DistilledPipeline
+        from ltx_pipelines_mlx.utils.samplers import DenoiseOutput
+
+        observed = {}
+
+        def fake_ancestral(model, video_state, audio_state, **kwargs):
+            observed.update(kwargs)
+            return DenoiseOutput(video_latent=video_state.latent, audio_latent=audio_state.latent)
+
+        def fake_deterministic(model, video_state, audio_state, **kwargs):
+            return DenoiseOutput(video_latent=video_state.latent, audio_latent=audio_state.latent)
+
+        import ltx_pipelines_mlx.distilled as distilled_mod
+
+        monkeypatch.setattr(distilled_mod, "ancestral_denoise_loop", fake_ancestral)
+        monkeypatch.setattr(distilled_mod, "denoise_loop", fake_deterministic)
+        monkeypatch.setattr(distilled_mod, "aggressive_cleanup", lambda: None)
+
+        model_dir = tmp_path / "m25"
+        _write_config(model_dir, "2.5.0")
+        pipe = DistilledPipeline(str(model_dir), low_memory=False, low_ram_streaming=False)
+        pipe.verbose = False
+        pipe._fast_stage1_package = SimpleNamespace(
+            transformer_path=Path("/model/transformer-distilled.safetensors"),
+            contract=SimpleNamespace(
+                schedule=(1.0, 0.98125, 0.909375, 0.421875, 0.0),
+                noise_step_indices=(0, 3, 5, 7),
+                noise_step_spans=None,
+                noise_reference_sigmas=None,
+                noise_total_steps=8,
+            ),
+        )
+        pipe._load_text_encoder = lambda: None
+        pipe._encode_text = lambda prompt: (mx.zeros((1, 2, 8)), mx.zeros((1, 2, 8)))
+        pipe.load = lambda: None
+        pipe._load_transformer_with_optional_streaming = lambda _path: object()
+        pipe.dit = object()
+        pipe.vae_encoder = _FakeVAEEncoder()
+        pipe.upsampler = _FakeUpsampler()
+
+        pipe.generate_two_stage(
+            "a cat on a mat",
+            height=32,
+            width=32,
+            num_frames=5,
+            frame_rate=24.0,
+            seed=42,
+        )
+
+        assert observed["sigmas"] == [1.0, 0.98125, 0.909375, 0.421875, 0.0]
+        assert observed["noise_step_indices"] == [0, 3, 5, 7]
+        assert observed["noise_total_steps"] == 8
+        assert pipe.dit is None
+        assert pipe._loaded is False
